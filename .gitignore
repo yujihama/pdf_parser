@@ -1,0 +1,9 @@
+__pycache__/
+*.py[cod]
+*$py.class
+
+*_report/
+sample_images.pdf
+
+.DS_Store
+Thumbs.db
