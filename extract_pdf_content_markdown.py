@@ -5,7 +5,7 @@ import html
 import json
 import re
 import shutil
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from statistics import median
 from typing import Any
@@ -26,6 +26,10 @@ class Word:
     block_no: int
     line_no: int
     word_no: int
+
+    @property
+    def center_x(self) -> float:
+        return (self.x0 + self.x1) / 2
 
     @property
     def center_y(self) -> float:
@@ -91,6 +95,10 @@ class TableCandidate:
     row_indices: list[int]
     bbox: BBox
     cells: list[list[str]]
+    method: str = "text_alignment"
+    x_lines: list[float] = field(default_factory=list)
+    y_lines: list[float] = field(default_factory=list)
+    merged_cells: list[dict[str, Any]] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -136,7 +144,7 @@ def parse_args() -> argparse.Namespace:
         description=(
             "Extract embedded PDF images and convert text-layer content into a "
             "Markdown-like file. Tables are reconstructed experimentally from "
-            "word coordinates."
+            "drawing grid lines and word coordinates."
         )
     )
     parser.add_argument("pdf", nargs="?", help="Input PDF path.")
@@ -198,6 +206,48 @@ def safe_text(value: Any) -> str:
 
 def round_bbox(values: list[float] | tuple[float, float, float, float]) -> BBox:
     return [round(float(value), 2) for value in values]
+
+
+def rect_area(bbox: BBox | tuple[float, float, float, float]) -> float:
+    left, top, right, bottom = (float(value) for value in bbox)
+    return max(right - left, 0.0) * max(bottom - top, 0.0)
+
+
+def rect_overlap_area(
+    left_bbox: BBox | tuple[float, float, float, float],
+    right_bbox: BBox | tuple[float, float, float, float],
+) -> float:
+    left_a, top_a, right_a, bottom_a = (float(value) for value in left_bbox)
+    left_b, top_b, right_b, bottom_b = (float(value) for value in right_bbox)
+    width = min(right_a, right_b) - max(left_a, left_b)
+    height = min(bottom_a, bottom_b) - max(top_a, top_b)
+    return max(width, 0.0) * max(height, 0.0)
+
+
+def rect_overlap_ratio(
+    left_bbox: BBox | tuple[float, float, float, float],
+    right_bbox: BBox | tuple[float, float, float, float],
+) -> float:
+    overlap = rect_overlap_area(left_bbox, right_bbox)
+    denominator = max(min(rect_area(left_bbox), rect_area(right_bbox)), 1.0)
+    return overlap / denominator
+
+
+def clamp_bbox(
+    bbox: tuple[float, float, float, float],
+    page_width: float,
+    page_height: float,
+    margin: float = 0.0,
+) -> BBox:
+    left, top, right, bottom = bbox
+    return round_bbox(
+        [
+            max(0.0, left - margin),
+            max(0.0, top - margin),
+            min(page_width, right + margin),
+            min(page_height, bottom + margin),
+        ]
+    )
 
 
 def prepare_out_dir(out_dir: Path, clean: bool, pdf_path: Path) -> None:
@@ -372,6 +422,608 @@ def join_words(words: list[Word]) -> str:
     sorted_words = sorted(words, key=lambda word: word.x0)
     text = " ".join(word.text for word in sorted_words if word.text)
     return re.sub(r"\s+", " ", text).strip()
+
+
+def join_cell_words(words: list[Word]) -> str:
+    if not words:
+        return ""
+    lines = group_words_into_rows(words)
+    cleaned_lines = [
+        re.sub(r"\s+", " ", line.text).strip()
+        for line in lines
+        if cell_has_text(line.text)
+    ]
+    return "\n".join(cleaned_lines)
+
+
+def cell_has_text(value: str) -> bool:
+    return bool(re.sub(r"\s+", "", value or ""))
+
+
+def merge_cell_text(values: list[str]) -> str:
+    lines: list[str] = []
+    for value in values:
+        for line in str(value).splitlines() or [str(value)]:
+            text = re.sub(r"\s+", " ", line).strip()
+            if text:
+                lines.append(text)
+    return "\n".join(lines)
+
+
+def point_xy(value: Any) -> tuple[float, float]:
+    if hasattr(value, "x") and hasattr(value, "y"):
+        return float(value.x), float(value.y)
+    return float(value[0]), float(value[1])
+
+
+def rect_xyxy(value: Any) -> tuple[float, float, float, float]:
+    if hasattr(value, "x0") and hasattr(value, "y0"):
+        return float(value.x0), float(value.y0), float(value.x1), float(value.y1)
+    return float(value[0]), float(value[1]), float(value[2]), float(value[3])
+
+
+def add_horizontal_line(
+    horizontal: list[dict[str, float]],
+    x1: float,
+    x2: float,
+    y: float,
+    source: str,
+) -> None:
+    left = min(x1, x2)
+    right = max(x1, x2)
+    if right - left < 6.0:
+        return
+    horizontal.append({"x1": left, "x2": right, "y": y, "source": source})
+
+
+def add_vertical_line(
+    vertical: list[dict[str, float]],
+    x: float,
+    y1: float,
+    y2: float,
+    source: str,
+) -> None:
+    top = min(y1, y2)
+    bottom = max(y1, y2)
+    if bottom - top < 6.0:
+        return
+    vertical.append({"x": x, "y1": top, "y2": bottom, "source": source})
+
+
+def extract_grid_lines_from_drawings(
+    drawings: list[Any],
+) -> tuple[list[dict[str, float]], list[dict[str, float]]]:
+    horizontal: list[dict[str, float]] = []
+    vertical: list[dict[str, float]] = []
+    axis_tol = 1.5
+
+    for drawing in drawings:
+        for item in drawing.get("items", []):
+            if not item:
+                continue
+            kind = item[0]
+            try:
+                if kind == "l" and len(item) >= 3:
+                    x1, y1 = point_xy(item[1])
+                    x2, y2 = point_xy(item[2])
+                    if abs(y1 - y2) <= axis_tol:
+                        add_horizontal_line(horizontal, x1, x2, (y1 + y2) / 2.0, "line")
+                    elif abs(x1 - x2) <= axis_tol:
+                        add_vertical_line(vertical, (x1 + x2) / 2.0, y1, y2, "line")
+                elif kind == "re" and len(item) >= 2:
+                    left, top, right, bottom = rect_xyxy(item[1])
+                    width = max(right - left, 0.0)
+                    height = max(bottom - top, 0.0)
+                    if width >= 6.0 and height >= 6.0:
+                        add_horizontal_line(horizontal, left, right, top, "rect_edge")
+                        add_horizontal_line(horizontal, left, right, bottom, "rect_edge")
+                        add_vertical_line(vertical, left, top, bottom, "rect_edge")
+                        add_vertical_line(vertical, right, top, bottom, "rect_edge")
+            except Exception:
+                continue
+
+    return horizontal, vertical
+
+
+def cluster_positions(values: list[float], tolerance: float = 3.0) -> list[float]:
+    clusters: list[list[float]] = []
+    for value in sorted(float(item) for item in values):
+        if not clusters or abs(value - (sum(clusters[-1]) / len(clusters[-1]))) > tolerance:
+            clusters.append([value])
+        else:
+            clusters[-1].append(value)
+    return [sum(cluster) / len(cluster) for cluster in clusters]
+
+
+def intervals_overlap(
+    start_a: float,
+    end_a: float,
+    start_b: float,
+    end_b: float,
+    tolerance: float = 0.0,
+) -> bool:
+    low_a, high_a = min(start_a, end_a), max(start_a, end_a)
+    low_b, high_b = min(start_b, end_b), max(start_b, end_b)
+    return min(high_a, high_b) + tolerance >= max(low_a, low_b)
+
+
+def merged_interval_coverage(
+    intervals: list[tuple[float, float]],
+    tolerance: float = 3.0,
+) -> float:
+    if not intervals:
+        return 0.0
+    normalized = sorted((min(start, end), max(start, end)) for start, end in intervals)
+    merged: list[list[float]] = []
+    for start, end in normalized:
+        if not merged or start > merged[-1][1] + tolerance:
+            merged.append([start, end])
+        else:
+            merged[-1][1] = max(merged[-1][1], end)
+    return sum(end - start for start, end in merged)
+
+
+def line_segment_coverage_at_position(
+    lines: list[dict[str, float]],
+    position_key: str,
+    target_position: float,
+    interval_start_key: str,
+    interval_end_key: str,
+    target_start: float,
+    target_end: float,
+    position_tolerance: float = 3.0,
+    interval_tolerance: float = 3.0,
+) -> float:
+    target_low = min(target_start, target_end)
+    target_high = max(target_start, target_end)
+    intervals: list[tuple[float, float]] = []
+    for line in lines:
+        if abs(float(line[position_key]) - target_position) > position_tolerance:
+            continue
+        line_low = min(float(line[interval_start_key]), float(line[interval_end_key]))
+        line_high = max(float(line[interval_start_key]), float(line[interval_end_key]))
+        overlap_start = max(target_low, line_low)
+        overlap_end = min(target_high, line_high)
+        if overlap_end > overlap_start:
+            intervals.append((overlap_start, overlap_end))
+    return merged_interval_coverage(intervals, tolerance=interval_tolerance)
+
+
+def vertical_boundary_present_for_row(
+    vertical: list[dict[str, float]],
+    x: float,
+    top: float,
+    bottom: float,
+) -> bool:
+    height = max(abs(bottom - top), 1.0)
+    coverage = line_segment_coverage_at_position(
+        vertical,
+        "x",
+        x,
+        "y1",
+        "y2",
+        top,
+        bottom,
+    )
+    return coverage / height >= 0.55
+
+
+def horizontal_boundary_present_for_column(
+    horizontal: list[dict[str, float]],
+    y: float,
+    left: float,
+    right: float,
+) -> bool:
+    width = max(abs(right - left), 1.0)
+    coverage = line_segment_coverage_at_position(
+        horizontal,
+        "y",
+        y,
+        "x1",
+        "x2",
+        left,
+        right,
+    )
+    return coverage / width >= 0.55
+
+
+def drawing_lines_intersect(
+    horizontal: dict[str, float],
+    vertical: dict[str, float],
+    tolerance: float = 3.0,
+) -> bool:
+    x = float(vertical["x"])
+    y = float(horizontal["y"])
+    return (
+        float(horizontal["x1"]) - tolerance <= x <= float(horizontal["x2"]) + tolerance
+        and float(vertical["y1"]) - tolerance <= y <= float(vertical["y2"]) + tolerance
+    )
+
+
+def detect_grid_regions(
+    horizontal: list[dict[str, float]],
+    vertical: list[dict[str, float]],
+    page_width: float,
+    page_height: float,
+    min_cols: int,
+    min_rows: int,
+) -> list[dict[str, Any]]:
+    horizontal_candidates = [
+        line
+        for line in horizontal
+        if float(line["x2"]) - float(line["x1"]) >= max(18.0, page_width * 0.025)
+    ]
+    vertical_candidates = [
+        line
+        for line in vertical
+        if float(line["y2"]) - float(line["y1"]) >= max(10.0, page_height * 0.012)
+    ]
+    if len(horizontal_candidates) < min_rows + 1 or len(vertical_candidates) < min_cols + 1:
+        return []
+
+    graph: dict[tuple[str, int], set[tuple[str, int]]] = {}
+    for h_index, h_line in enumerate(horizontal_candidates):
+        h_node = ("h", h_index)
+        for v_index, v_line in enumerate(vertical_candidates):
+            if not drawing_lines_intersect(h_line, v_line):
+                continue
+            v_node = ("v", v_index)
+            graph.setdefault(h_node, set()).add(v_node)
+            graph.setdefault(v_node, set()).add(h_node)
+
+    regions: list[dict[str, Any]] = []
+    visited: set[tuple[str, int]] = set()
+    for start_node in list(graph):
+        if start_node in visited:
+            continue
+        stack = [start_node]
+        component: set[tuple[str, int]] = set()
+        while stack:
+            node = stack.pop()
+            if node in visited:
+                continue
+            visited.add(node)
+            component.add(node)
+            stack.extend(graph.get(node, set()) - visited)
+
+        h_lines = [horizontal_candidates[index] for kind, index in component if kind == "h"]
+        v_lines = [vertical_candidates[index] for kind, index in component if kind == "v"]
+        x_lines = cluster_positions([float(line["x"]) for line in v_lines], tolerance=3.0)
+        y_lines = cluster_positions([float(line["y"]) for line in h_lines], tolerance=3.0)
+        if len(x_lines) < min_cols + 1 or len(y_lines) < min_rows + 1:
+            continue
+        left, right = min(x_lines), max(x_lines)
+        top, bottom = min(y_lines), max(y_lines)
+        width = right - left
+        height = bottom - top
+        if width < max(32.0, page_width * 0.04) or height < max(16.0, page_height * 0.015):
+            continue
+        regions.append(
+            {
+                "method": "drawing_grid",
+                "bbox": clamp_bbox((left, top, right, bottom), page_width, page_height, margin=3.0),
+                "x_lines": [round(value, 2) for value in x_lines],
+                "y_lines": [round(value, 2) for value in y_lines],
+            }
+        )
+
+    accepted: list[dict[str, Any]] = []
+    for region in sorted(regions, key=lambda item: -rect_area(item["bbox"])):
+        if any(rect_overlap_ratio(region["bbox"], existing["bbox"]) >= 0.80 for existing in accepted):
+            continue
+        accepted.append(region)
+    accepted.sort(key=lambda item: (float(item["bbox"][1]), float(item["bbox"][0])))
+    return accepted
+
+
+def horizontal_merge_groups_for_grid(
+    x_lines: list[float],
+    y_lines: list[float],
+    vertical: list[dict[str, float]],
+) -> list[list[tuple[int, int]]]:
+    columns = max(len(x_lines) - 1, 0)
+    rows = max(len(y_lines) - 1, 0)
+    all_groups: list[list[tuple[int, int]]] = []
+    for row_index in range(rows):
+        top = y_lines[row_index]
+        bottom = y_lines[row_index + 1]
+        row_groups: list[tuple[int, int]] = []
+        start_col = 0
+        for boundary_index in range(1, columns):
+            if vertical_boundary_present_for_row(vertical, x_lines[boundary_index], top, bottom):
+                row_groups.append((start_col, boundary_index))
+                start_col = boundary_index
+        row_groups.append((start_col, columns))
+        all_groups.append(row_groups)
+    return all_groups
+
+
+def vertical_merge_groups_for_grid(
+    x_lines: list[float],
+    y_lines: list[float],
+    horizontal: list[dict[str, float]],
+) -> list[list[tuple[int, int]]]:
+    columns = max(len(x_lines) - 1, 0)
+    rows = max(len(y_lines) - 1, 0)
+    all_groups: list[list[tuple[int, int]]] = []
+    for col_index in range(columns):
+        left = x_lines[col_index]
+        right = x_lines[col_index + 1]
+        col_groups: list[tuple[int, int]] = []
+        start_row = 0
+        for boundary_index in range(1, rows):
+            if horizontal_boundary_present_for_column(horizontal, y_lines[boundary_index], left, right):
+                col_groups.append((start_row, boundary_index))
+                start_row = boundary_index
+        col_groups.append((start_row, rows))
+        all_groups.append(col_groups)
+    return all_groups
+
+
+def normalize_horizontal_merges(
+    matrix: list[list[str]],
+    merge_groups: list[list[tuple[int, int]]],
+) -> tuple[list[list[str]], list[dict[str, Any]]]:
+    normalized = [list(row) for row in matrix]
+    merged_cells: list[dict[str, Any]] = []
+    for row_index, row_groups in enumerate(merge_groups):
+        if row_index >= len(normalized):
+            continue
+        for start_col, end_col in row_groups:
+            if end_col - start_col <= 1:
+                continue
+            values = [normalized[row_index][col] for col in range(start_col, end_col)]
+            nonempty = [value for value in values if cell_has_text(value)]
+            value = merge_cell_text(nonempty)
+            normalized[row_index][start_col] = value
+            for col_index in range(start_col + 1, end_col):
+                normalized[row_index][col_index] = ""
+            if value:
+                merged_cells.append(
+                    {
+                        "row": row_index + 1,
+                        "col": start_col + 1,
+                        "rowspan": 1,
+                        "colspan": end_col - start_col,
+                        "text": value,
+                    }
+                )
+    return normalized, merged_cells
+
+
+def normalize_vertical_merges(
+    matrix: list[list[str]],
+    merge_groups: list[list[tuple[int, int]]],
+) -> tuple[list[list[str]], list[dict[str, Any]]]:
+    normalized = [list(row) for row in matrix]
+    merged_cells: list[dict[str, Any]] = []
+    for col_index, col_groups in enumerate(merge_groups):
+        for start_row, end_row in col_groups:
+            if end_row - start_row <= 1:
+                continue
+            values = [
+                normalized[row_index][col_index]
+                for row_index in range(start_row, min(end_row, len(normalized)))
+                if col_index < len(normalized[row_index])
+                and cell_has_text(normalized[row_index][col_index])
+            ]
+            if not values:
+                continue
+            value = merge_cell_text(values)
+            normalized[start_row][col_index] = value
+            for row_index in range(start_row + 1, min(end_row, len(normalized))):
+                if col_index < len(normalized[row_index]):
+                    normalized[row_index][col_index] = ""
+            merged_cells.append(
+                {
+                    "row": start_row + 1,
+                    "col": col_index + 1,
+                    "rowspan": end_row - start_row,
+                    "colspan": 1,
+                    "text": value,
+                }
+            )
+    return normalized, merged_cells
+
+
+def interval_index(boundaries: list[float], value: float, tolerance: float = 2.0) -> int | None:
+    for index in range(max(len(boundaries) - 1, 0)):
+        if boundaries[index] - tolerance <= value <= boundaries[index + 1] + tolerance:
+            return index
+    return None
+
+
+def trim_matrix_edges(
+    matrix: list[list[str]],
+    x_lines: list[float],
+    y_lines: list[float],
+) -> tuple[list[list[str]], list[float], list[float]] | None:
+    row_indices = [index for index, row in enumerate(matrix) if any(cell_has_text(cell) for cell in row)]
+    if not row_indices:
+        return None
+    first_row = min(row_indices)
+    last_row = max(row_indices)
+    column_count = len(matrix[0]) if matrix else 0
+    col_indices = [
+        index
+        for index in range(column_count)
+        if any(cell_has_text(matrix[row_index][index]) for row_index in range(first_row, last_row + 1))
+    ]
+    if not col_indices:
+        return None
+    first_col = min(col_indices)
+    last_col = max(col_indices)
+    trimmed = [
+        row[first_col : last_col + 1]
+        for row in matrix[first_row : last_row + 1]
+    ]
+    return (
+        trimmed,
+        x_lines[first_col : last_col + 2],
+        y_lines[first_row : last_row + 2],
+    )
+
+
+def build_grid_table_candidate(
+    page_no: int,
+    table_no: int,
+    rows: list[TextRow],
+    horizontal: list[dict[str, float]],
+    vertical: list[dict[str, float]],
+    region: dict[str, Any],
+    min_cols: int,
+    min_rows: int,
+) -> TableCandidate | None:
+    left, top, right, bottom = (float(value) for value in region["bbox"])
+    region_x_lines = [float(value) for value in region.get("x_lines", [])]
+    region_y_lines = [float(value) for value in region.get("y_lines", [])]
+    x_lines = cluster_positions(
+        [
+            *region_x_lines,
+            *[
+                float(line["x"])
+                for line in vertical
+                if left - 5.0 <= float(line["x"]) <= right + 5.0
+                and intervals_overlap(float(line["y1"]), float(line["y2"]), top, bottom, 3.0)
+            ],
+        ],
+        tolerance=3.0,
+    )
+    y_lines = cluster_positions(
+        [
+            *region_y_lines,
+            *[
+                float(line["y"])
+                for line in horizontal
+                if top - 5.0 <= float(line["y"]) <= bottom + 5.0
+                and intervals_overlap(float(line["x1"]), float(line["x2"]), left, right, 3.0)
+            ],
+        ],
+        tolerance=3.0,
+    )
+    x_lines = [value for value in sorted(x_lines) if left - 5.0 <= value <= right + 5.0]
+    y_lines = [value for value in sorted(y_lines) if top - 5.0 <= value <= bottom + 5.0]
+    if len(x_lines) < min_cols + 1 or len(y_lines) < min_rows + 1:
+        return None
+
+    table_words = [
+        word
+        for row in rows
+        for word in row.words
+        if left - 2.0 <= word.center_x <= right + 2.0
+        and top - 2.0 <= word.center_y <= bottom + 2.0
+    ]
+    if not table_words:
+        return None
+
+    row_count = len(y_lines) - 1
+    col_count = len(x_lines) - 1
+    word_cells: list[list[list[Word]]] = [
+        [[] for _col in range(col_count)] for _row in range(row_count)
+    ]
+    for word in table_words:
+        row_index = interval_index(y_lines, word.center_y)
+        col_index = interval_index(x_lines, word.center_x)
+        if row_index is None or col_index is None:
+            continue
+        word_cells[row_index][col_index].append(word)
+
+    matrix = [
+        [join_cell_words(cell_words) for cell_words in row_cells]
+        for row_cells in word_cells
+    ]
+    trimmed_result = trim_matrix_edges(matrix, x_lines, y_lines)
+    if trimmed_result is None:
+        return None
+    matrix, x_lines, y_lines = trimmed_result
+    if len(matrix) < min_rows or (len(matrix[0]) if matrix else 0) < min_cols:
+        return None
+
+    horizontal_merge_groups = horizontal_merge_groups_for_grid(x_lines, y_lines, vertical)
+    vertical_merge_groups = vertical_merge_groups_for_grid(x_lines, y_lines, horizontal)
+    matrix, horizontal_merges = normalize_horizontal_merges(matrix, horizontal_merge_groups)
+    matrix, vertical_merges = normalize_vertical_merges(matrix, vertical_merge_groups)
+    merged_cells = horizontal_merges + vertical_merges
+    row_indices = [
+        row.index
+        for row in rows
+        if top - 2.0 <= row.center_y <= bottom + 2.0
+        and row.x1 >= left - 2.0
+        and row.x0 <= right + 2.0
+    ]
+    return TableCandidate(
+        page_no=page_no,
+        table_no=table_no,
+        row_indices=row_indices,
+        bbox=round_bbox([min(x_lines), min(y_lines), max(x_lines), max(y_lines)]),
+        cells=matrix,
+        method="drawing_grid",
+        x_lines=[round(value, 2) for value in x_lines],
+        y_lines=[round(value, 2) for value in y_lines],
+        merged_cells=merged_cells,
+    )
+
+
+def detect_grid_tables(
+    rows: list[TextRow],
+    drawings: list[Any],
+    page_no: int,
+    page_width: float,
+    page_height: float,
+    min_cols: int,
+    min_rows: int,
+) -> list[TableCandidate]:
+    horizontal, vertical = extract_grid_lines_from_drawings(drawings)
+    regions = detect_grid_regions(
+        horizontal=horizontal,
+        vertical=vertical,
+        page_width=page_width,
+        page_height=page_height,
+        min_cols=min_cols,
+        min_rows=min_rows,
+    )
+    tables: list[TableCandidate] = []
+    for region in regions:
+        table = build_grid_table_candidate(
+            page_no=page_no,
+            table_no=len(tables) + 1,
+            rows=rows,
+            horizontal=horizontal,
+            vertical=vertical,
+            region=region,
+            min_cols=min_cols,
+            min_rows=min_rows,
+        )
+        if table is not None:
+            tables.append(table)
+    return tables
+
+
+def with_table_number(table: TableCandidate, table_no: int) -> TableCandidate:
+    return TableCandidate(
+        page_no=table.page_no,
+        table_no=table_no,
+        row_indices=table.row_indices,
+        bbox=table.bbox,
+        cells=table.cells,
+        method=table.method,
+        x_lines=table.x_lines,
+        y_lines=table.y_lines,
+        merged_cells=table.merged_cells,
+    )
+
+
+def merge_table_candidates(
+    grid_tables: list[TableCandidate],
+    text_tables: list[TableCandidate],
+) -> list[TableCandidate]:
+    tables = list(grid_tables)
+    for table in text_tables:
+        if any(rect_overlap_ratio(table.bbox, grid_table.bbox) >= 0.50 for grid_table in grid_tables):
+            continue
+        tables.append(table)
+    tables.sort(key=lambda item: (float(item.bbox[1]), float(item.bbox[0])))
+    return [with_table_number(table, index) for index, table in enumerate(tables, start=1)]
 
 
 def split_row_into_segments(row: TextRow, cell_gap: float) -> list[RowSegment]:
@@ -588,7 +1240,14 @@ def rel_link(base_dir: Path, path: Path | None) -> str:
 
 
 def markdown_escape_cell(value: str) -> str:
-    return value.replace("\\", "\\\\").replace("|", "\\|").replace("\n", " ").strip()
+    return (
+        value.replace("\\", "\\\\")
+        .replace("|", "\\|")
+        .replace("\r\n", "\n")
+        .replace("\r", "\n")
+        .replace("\n", "<br>")
+        .strip()
+    )
 
 
 def table_to_lightweight_text(table: TableCandidate) -> str:
@@ -605,6 +1264,16 @@ def table_to_lightweight_text(table: TableCandidate) -> str:
             f"bbox={table.bbox} rows={len(normalized_rows)} cols={column_count}]"
         ),
     ]
+    if table.merged_cells:
+        merge_parts = []
+        for merge in table.merged_cells:
+            row = merge.get("row")
+            col = merge.get("col")
+            rowspan = merge.get("rowspan", 1)
+            colspan = merge.get("colspan", 1)
+            text = markdown_escape_cell(str(merge.get("text") or ""))
+            merge_parts.append(f"r{row}c{col} rowspan={rowspan} colspan={colspan} text={text}")
+        lines.append("merged: " + "; ".join(merge_parts))
     for row_index, row in enumerate(normalized_rows, start=1):
         cells = " | ".join(markdown_escape_cell(cell) for cell in row)
         lines.append(f"row {row_index}: {cells}")
@@ -721,8 +1390,9 @@ def build_html(
     pages_html = "\n".join(page_to_html(out_dir, page) for page in pages)
     extraction_text = (
         'Text: <code>page.get_text("words")</code>. Images: '
-        '<code>page.get_images(full=True)</code>. Tables: coordinate grid, '
-        'rendered as lightweight <code>[TABLE]</code> blocks with no header inference.'
+        '<code>page.get_images(full=True)</code>. Tables: drawing-grid first, '
+        'then text-coordinate fallback, rendered as lightweight <code>[TABLE]</code> '
+        'blocks with no header inference.'
     )
     return f"""<!doctype html>
 <html lang="ja">
@@ -921,8 +1591,12 @@ def page_to_structure(out_dir: Path, page: PageExtraction) -> dict[str, Any]:
         "tables": [
             {
                 "table_no": table.table_no,
+                "method": table.method,
                 "bbox": table.bbox,
                 "row_indices": table.row_indices,
+                "x_lines": table.x_lines,
+                "y_lines": table.y_lines,
+                "merged_cells": table.merged_cells,
                 "cells": table.cells,
             }
             for table in page.tables
@@ -984,15 +1658,25 @@ def extract_page(
 ) -> PageExtraction:
     preview_path = render_page_preview(page, out_dir, page_no, dpi) if render_pages else None
     rows = group_words_into_rows(extract_words(page))
-    tables = detect_tables(
+    drawings = page.get_drawings()
+    grid_tables = detect_grid_tables(
+        rows=rows,
+        drawings=drawings,
+        page_no=page_no,
+        page_width=float(page.rect.width),
+        page_height=float(page.rect.height),
+        min_cols=min_table_cols,
+        min_rows=min_table_rows,
+    )
+    text_tables = detect_tables(
         rows=rows,
         page_no=page_no,
         min_cols=min_table_cols,
         min_rows=min_table_rows,
         cell_gap_override=cell_gap,
     )
+    tables = merge_table_candidates(grid_tables, text_tables)
     images = extract_images(doc, page, out_dir, page_no)
-    drawings = page.get_drawings()
     markdown = build_page_markdown(out_dir, rows, tables, images)
     return PageExtraction(
         page_no=page_no,

@@ -46,4 +46,4 @@ python .\extract_pdf_content_markdown.py .\input.pdf --out .\pdf_content_markdow
 - `pdf_content_markdown/images/`: `page.get_images(full=True)` から抽出した画像PNG
 - `pdf_content_markdown/raw/`: `doc.extract_image(xref)` で取り出した元画像
 
-テーブル復元は `page.get_text("words")` の単語座標を使ったヒューリスティックです。横方向の大きな隙間でセル候補に分割し、複数行で揃う列を軽量な `[TABLE] ... [/TABLE]` ブロックにします。ヘッダー推定はせず、検出した行列構造だけを `row N: ...` として出力します。PDFによって閾値調整が必要な場合は `--cell-gap`, `--min-table-cols`, `--min-table-rows` を変更してください。
+テーブル復元はまず `page.get_drawings()` の水平線・垂直線から罫線グリッドを作り、単語の中心座標をセルに割り当てます。罫線の欠落から判定できる結合セルは、先頭セルへ値を寄せて `merged:` 行と `structure.json` の `merged_cells` に残します。セル内改行は `content.md` では `<br>`、`structure.json` では `\n` として保持します。罫線グリッドが取れない場合のみ、`page.get_text("words")` の単語座標を使った従来のテキスト整列ベース復元へフォールバックします。ヘッダー推定はせず、検出した行列構造だけを `row N: ...` として出力します。PDFによって閾値調整が必要な場合は `--cell-gap`, `--min-table-cols`, `--min-table-rows` を変更してください。
